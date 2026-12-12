@@ -27,6 +27,7 @@ import { SeedModule } from "./modules/seed/seed.module";
 import { ScheduleModule } from "@nestjs/schedule";
 import { ThrottlerModule, ThrottlerGuard, seconds } from "@nestjs/throttler";
 import { LoggerModule } from "nestjs-pino";
+import { httpLogOptions } from "./common/http-logging";
 
 @Module({
   imports: [
@@ -39,6 +40,7 @@ import { LoggerModule } from "nestjs-pino";
     }),
     LoggerModule.forRoot({
       pinoHttp: {
+        ...httpLogOptions,
         transport: process.env.NODE_ENV !== "production" ? { target: "pino-pretty" } : undefined
       }
     }),

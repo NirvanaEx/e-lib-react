@@ -1,4 +1,4 @@
-FROM node:24-alpine AS builder
+FROM node:24.23.0-alpine AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
@@ -12,7 +12,7 @@ ARG VITE_API_URL
 ENV VITE_API_URL=${VITE_API_URL}
 RUN npm run build --workspace apps/web
 
-FROM nginx:alpine
+FROM nginx:1.31.10-alpine
 COPY --from=builder /app/apps/web/dist /usr/share/nginx/html
 # Шаблон, а не готовый конфиг: entrypoint nginx подставит в него APP_PORT.
 # NGINX_ENVSUBST_FILTER ограничивает подстановку одной переменной, иначе

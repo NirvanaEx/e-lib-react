@@ -7,14 +7,12 @@ import {
   Post,
   Query,
   UploadedFile,
+  UseGuards,
   UseInterceptors
 } from "@nestjs/common";
 import { ApiBearerAuth, ApiConsumes, ApiTags } from "@nestjs/swagger";
-import { FileInterceptor } from "@nestjs/platform-express";
-import { diskStorage } from "multer";
-import { uploadLimits } from "../../common/upload-limits";
-import fs from "fs";
-import path from "path";
+import { DocumentUpload, DocumentUploadCleanup } from "./document-upload";
+import { FileRequestUploadGuard } from "./file-request-upload.guard";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { Access } from "../../common/decorators/access.decorator";
 import { User } from "../../common/decorators/user.decorator";
@@ -24,13 +22,6 @@ import { CreateFileRequestDto } from "./dto/create-file-request.dto";
 import { FileRequestsQueryDto } from "./dto/file-requests-query.dto";
 import { UploadAssetDto } from "./dto/upload-asset.dto";
 import { UpdateFileRequestDto } from "./dto/update-file-request.dto";
-
-const rawUploadDir = process.env.UPLOAD_DIR || "uploads";
-const uploadDir = path.isAbsolute(rawUploadDir) ? rawUploadDir : path.resolve(process.cwd(), rawUploadDir);
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-const maxSize = Number(process.env.MAX_UPLOAD_SIZE_MB || 10) * 1024 * 1024;
 
 @ApiTags("user/requests")
 @ApiBearerAuth()
@@ -78,19 +69,8 @@ export class FileRequestsUserController {
   }
 
   @ApiConsumes("multipart/form-data")
-  @UseInterceptors(
-    FileInterceptor("file", {
-      storage: diskStorage({
-        destination: uploadDir,
-        // See FilesController: the temp file keeps a fixed extension until the
-        // allowlist in uploadRequestAsset has accepted the upload.
-        filename: (_req, _file, cb) => {
-          cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}.tmp`);
-        }
-      }),
-      limits: uploadLimits(maxSize)
-    })
-  )
+  @UseGuards(FileRequestUploadGuard)
+  @UseInterceptors(DocumentUploadCleanup, DocumentUpload)
   @Post(":id/assets")
   @Access("file.read")
   async uploadAsset(

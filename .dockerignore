@@ -1,8 +1,9 @@
 .git
-.env
+**/.env
+**/.env.*
 **/node_modules
 **/dist
-uploads
+**/uploads
 *.tar
 *.tar.gz
 *.tgz

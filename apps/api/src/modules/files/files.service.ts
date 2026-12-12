@@ -1,16 +1,14 @@
 import { applySorting, SortParams } from "../../common/utils/sorting";
 import { BadRequestException, Injectable, NotFoundException, ForbiddenException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import path from "path";
 import fs from "fs/promises";
-import { v4 as uuidv4 } from "uuid";
 import { DatabaseService } from "../../db/database.service";
 import { AuditService } from "../audit/audit.service";
 import { DownloadsService } from "../downloads/downloads.service";
 import { ViewsService } from "../views/views.service";
 import { buildPaginationMeta } from "../../common/utils/pagination";
 import { getAvailableLangs, normalizeLang, selectTranslation, Lang } from "../../common/utils/lang";
-import { decodeUploadFilename } from "../../common/utils/filename";
+import { newDocumentPath, removeDocumentFile, validateDocumentUpload } from "./document-upload";
 
 type FileTranslation = { lang: Lang; title: string; description?: string | null };
 
@@ -43,15 +41,6 @@ export class FilesService {
 
   private getDefaultLang(): Lang {
     return normalizeLang(this.config.get<string>("DEFAULT_DATA_LANG", "ru")) || "ru";
-  }
-
-  private getUploadDir() {
-    const dir = this.config.get<string>("UPLOAD_DIR", "uploads");
-    return path.isAbsolute(dir) ? dir : path.resolve(process.cwd(), dir);
-  }
-
-  private async ensureUploadDir(dir: string) {
-    await fs.mkdir(dir, { recursive: true });
   }
 
   private async getDepartmentScopeIds(departmentId: number | null) {
@@ -196,50 +185,6 @@ export class FilesService {
   private toUserFacingTitle(title?: string | null) {
     if (!title) return null;
     return title.replace(/\s*\(legacy\)\s*$/i, "").trim();
-  }
-
-  private async deleteFileSafe(filePath: string) {
-    try {
-      await fs.unlink(filePath);
-    } catch (_err) {
-      return;
-    }
-  }
-
-  private getDateParts(date = new Date()) {
-    const year = String(date.getFullYear());
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-    return { year, month, day };
-  }
-
-  private sanitizeFileName(originalName: string) {
-    const base = path.basename(originalName || "");
-    const safe = base.replace(/[<>:"/\\|?*]+/g, "_").replace(/\s+/g, " ").trim();
-    return safe || `${uuidv4()}`;
-  }
-
-  private async ensureUniquePath(targetPath: string) {
-    const parsed = path.parse(targetPath);
-    let candidate = targetPath;
-    let counter = 1;
-    while (true) {
-      try {
-        await fs.access(candidate);
-        candidate = path.join(parsed.dir, `${parsed.name}_${counter}${parsed.ext}`);
-        counter += 1;
-      } catch (_err) {
-        return candidate;
-      }
-    }
-  }
-
-  private async buildAssetPath(originalName: string) {
-    const safeName = this.sanitizeFileName(originalName);
-    const { year, month, day } = this.getDateParts();
-    const dir = path.join(this.getUploadDir(), year, month, day);
-    const rawPath = path.join(dir, safeName);
-    return this.ensureUniquePath(rawPath);
   }
 
   private async validateAccess(user: any, fileItemId: number) {
@@ -1620,7 +1565,7 @@ export class FilesService {
 
   async createVersion(fileItemId: number, dto: any, actorId: number) {
     return this.dbService.db.transaction(async (trx) => {
-      const file = await trx("file_items").where({ id: fileItemId }).first();
+      const file = await trx("file_items").where({ id: fileItemId }).forUpdate().first();
       if (!file) throw new NotFoundException();
 
       const max = await trx("file_versions")
@@ -1662,8 +1607,7 @@ export class FilesService {
           .select("lang", "path", "original_name", "mime", "size", "checksum");
 
         for (const asset of assets) {
-          const newPath = await this.buildAssetPath(asset.original_name);
-          await this.ensureUploadDir(path.dirname(newPath));
+          const newPath = await newDocumentPath(this.config, asset.original_name);
           await fs.copyFile(asset.path, newPath);
 
           await trx("file_version_assets").insert({
@@ -1847,82 +1791,37 @@ export class FilesService {
   }
 
   async uploadAsset(fileItemId: number, versionId: number, lang: string, file: Express.Multer.File, actorId: number) {
-    if (!file) throw new BadRequestException("File is required");
-    const version = await this.dbService.db("file_versions")
-      .where({ id: versionId, file_item_id: fileItemId })
-      .whereNull("deleted_at")
-      .first();
-    if (!version) throw new NotFoundException();
-
-    const maxSizeMb = Number(this.config.get<string>("MAX_UPLOAD_SIZE_MB", "10"));
-    if (file.size > maxSizeMb * 1024 * 1024) {
-      await this.deleteFileSafe(file.path);
-      throw new BadRequestException("File too large");
-    }
-
-    const allowed = (this.config.get<string>("ALLOWED_EXTENSIONS", "pdf,txt,docx") || "")
-      .split(",")
-      .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
-    const originalName = decodeUploadFilename(file.originalname);
-    const ext = path.extname(originalName).replace(".", "").toLowerCase();
-    if (allowed.length && !allowed.includes(ext)) {
-      await this.deleteFileSafe(file.path);
-      throw new BadRequestException("File extension not allowed");
-    }
-    const allowedMimes = (this.config.get<string>("ALLOWED_MIME_TYPES", "") || "")
-      .split(",")
-      .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
-    const mime = (file.mimetype || "").toLowerCase();
-    if (allowedMimes.length && !allowedMimes.includes(mime)) {
-      await this.deleteFileSafe(file.path);
-      throw new BadRequestException("File type not allowed");
-    }
-
-    const newPath = await this.buildAssetPath(originalName);
-    await this.ensureUploadDir(path.dirname(newPath));
-    await fs.rename(file.path, newPath);
-
-    const now = this.dbService.db.fn.now();
-    const existing = await this.dbService.db("file_version_assets")
-      .where({ file_version_id: versionId, lang })
-      .first();
-    if (existing) {
-      await this.deleteFileSafe(existing.path);
-      await this.dbService.db("file_version_assets")
-        .where({ id: existing.id })
-        .update({
-          original_name: originalName,
-          mime: file.mimetype,
-          size: file.size,
-          path: newPath,
-          checksum: null,
-          deleted_at: null,
-          updated_at: now
-        });
-      await this.auditService.log({
-        actorUserId: actorId,
-        action: "FILE_ASSET_UPLOADED",
-        entityType: "FILE_VERSION",
-        entityId: versionId,
-        meta: { lang, size: file.size, originalName }
-      });
-      return { id: existing.id };
-    }
-
-    const [asset] = await this.dbService.db("file_version_assets")
-      .insert({
-        file_version_id: versionId,
-        lang,
+    const originalName = validateDocumentUpload(file, this.config);
+    const newPath = await newDocumentPath(this.config, originalName);
+    const { id, previousPath } = await this.dbService.db.transaction(async (trx) => {
+      const version = await trx("file_versions")
+        .where({ id: versionId, file_item_id: fileItemId })
+        .whereNull("deleted_at")
+        .forUpdate()
+        .first("id");
+      if (!version) throw new NotFoundException();
+      const existing = await trx("file_version_assets")
+        .where({ file_version_id: versionId, lang })
+        .first("id", "path");
+      const metadata = {
         original_name: originalName,
         mime: file.mimetype,
         size: file.size,
         path: newPath,
-        created_at: now,
-        updated_at: now
-      })
-      .returning("id");
+        updated_at: trx.fn.now()
+      };
+      const [asset] = await trx("file_version_assets")
+        .insert({ file_version_id: versionId, lang, ...metadata, created_at: trx.fn.now() })
+        .onConflict(["file_version_id", "lang"])
+        .merge({ ...metadata, checksum: null, deleted_at: null })
+        .returning("id");
+      await fs.rename(file.path, newPath);
+      return { id: asset.id, previousPath: existing?.path };
+    }).catch(async (error) => {
+      await removeDocumentFile(newPath);
+      throw error;
+    });
+    if (previousPath) await removeDocumentFile(previousPath);
 
     await this.auditService.log({
       actorUserId: actorId,
@@ -1932,7 +1831,7 @@ export class FilesService {
       meta: { lang, size: file.size, originalName }
     });
 
-    return { id: asset.id || asset };
+    return { id };
   }
 
   async deleteAsset(fileItemId: number, versionId: number, assetId: number, actorId: number) {

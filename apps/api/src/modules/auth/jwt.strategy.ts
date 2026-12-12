@@ -36,7 +36,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       const match = cookies.find((part: string) => part.startsWith(`${cookieName}=`));
       if (!match) return null;
       const value = match.slice(cookieName.length + 1);
-      return value ? decodeURIComponent(value) : null;
+      // The cookie is user input. An invalid escape should fail authentication.
+      try {
+        return value ? decodeURIComponent(value) : null;
+      } catch {
+        return null;
+      }
     };
 
     super({

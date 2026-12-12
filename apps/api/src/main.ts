@@ -8,9 +8,10 @@ import { Logger } from "nestjs-pino";
 import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
 import { requestContextMiddleware } from "./common/request-context";
 import { UploadExceptionFilter } from "./common/upload-exception.filter";
+import { configureHttpBodyParsing } from "./common/http-body-parsing";
 
 async function bootstrap() {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: true });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: true, bodyParser: false });
   const configService = app.get(ConfigService);
   const isProd = configService.get<string>("NODE_ENV") === "production";
   app.useLogger(app.get(Logger));
@@ -26,6 +27,7 @@ async function bootstrap() {
   }
   app.use(requestContextMiddleware);
   app.use(helmet());
+  configureHttpBodyParsing(app);
   app.useGlobalFilters(new UploadExceptionFilter());
   const corsOrigins = (configService.get<string>("CORS_ORIGINS", "") || "")
     .split(",")

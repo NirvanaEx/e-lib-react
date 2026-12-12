@@ -1,13 +1,14 @@
 # Table sorting regression tests
 
-Security upload regression tests (no database required):
+Security regression tests:
 
 ```sh
 npm run test:security --workspace apps/api
 ```
 
-These exercise the NestJS/Multer integration over HTTP: valid disk uploads,
-file/field size limits, extra files, malicious field names and disk cleanup.
+These exercise the HTTP logger, body parsing and upload limits. Set
+`TEST_DATABASE_URL` to a disposable PostgreSQL database to also check permissions,
+file cleanup and concurrent replacement/approval on the real upload route.
 
 Set `TEST_DATABASE_URL` to a disposable PostgreSQL database, then run:
 

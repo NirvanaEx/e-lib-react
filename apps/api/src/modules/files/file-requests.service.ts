@@ -1,14 +1,13 @@
 import { selectJoinedPage, translatedTitle, categoryPath, SortParams } from "../../common/utils/sorting";
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import path from "path";
 import fs from "fs/promises";
-import { v4 as uuidv4 } from "uuid";
+import type { Knex } from "knex";
 import { DatabaseService } from "../../db/database.service";
 import { AuditService } from "../audit/audit.service";
 import { buildPaginationMeta } from "../../common/utils/pagination";
 import { getAvailableLangs, normalizeLang, selectTranslation, Lang } from "../../common/utils/lang";
-import { decodeUploadFilename } from "../../common/utils/filename";
+import { newDocumentPath, removeDocumentFile, validateDocumentUpload } from "./document-upload";
 
 type FileRequestTranslation = { lang: Lang; title: string; description?: string | null };
 
@@ -22,59 +21,6 @@ export class FileRequestsService {
 
   private getDefaultLang(): Lang {
     return normalizeLang(this.config.get<string>("DEFAULT_DATA_LANG", "ru")) || "ru";
-  }
-
-  private getUploadDir() {
-    const dir = this.config.get<string>("UPLOAD_DIR", "uploads");
-    return path.isAbsolute(dir) ? dir : path.resolve(process.cwd(), dir);
-  }
-
-  private async ensureUploadDir(dir: string) {
-    await fs.mkdir(dir, { recursive: true });
-  }
-
-  private async deleteFileSafe(filePath: string) {
-    try {
-      await fs.unlink(filePath);
-    } catch (_err) {
-      return;
-    }
-  }
-
-  private getDateParts(date = new Date()) {
-    const year = String(date.getFullYear());
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-    return { year, month, day };
-  }
-
-  private sanitizeFileName(originalName: string) {
-    const base = path.basename(originalName || "");
-    const safe = base.replace(/[<>:"/\\|?*]+/g, "_").replace(/\s+/g, " ").trim();
-    return safe || `${uuidv4()}`;
-  }
-
-  private async ensureUniquePath(targetPath: string) {
-    const parsed = path.parse(targetPath);
-    let candidate = targetPath;
-    let counter = 1;
-    while (true) {
-      try {
-        await fs.access(candidate);
-        candidate = path.join(parsed.dir, `${parsed.name}_${counter}${parsed.ext}`);
-        counter += 1;
-      } catch (_err) {
-        return candidate;
-      }
-    }
-  }
-
-  private async buildAssetPath(originalName: string) {
-    const safeName = this.sanitizeFileName(originalName);
-    const { year, month, day } = this.getDateParts();
-    const dir = path.join(this.getUploadDir(), year, month, day);
-    const rawPath = path.join(dir, safeName);
-    return this.ensureUniquePath(rawPath);
   }
 
   private async getDepartmentScopeIds(departmentId: number | null) {
@@ -93,8 +39,8 @@ export class FileRequestsService {
     return rows.map((row: any) => Number(row.id)).filter((id: number) => Number.isFinite(id));
   }
 
-  private async assertUserCanSubmit(userId: number) {
-    const user = await this.dbService.db("users")
+  private async assertUserCanSubmit(userId: number, db: Knex = this.dbService.db) {
+    const user = await db("users")
       .select("id", "can_submit_files")
       .where({ id: userId })
       .whereNull("deleted_at")
@@ -344,70 +290,46 @@ export class FileRequestsService {
     return { id: requestId };
   }
 
-  async uploadRequestAsset(requestId: number, lang: string, file: Express.Multer.File, actor: any) {
-    if (!file) throw new BadRequestException("File is required");
-    const request = await this.dbService.db("file_requests")
-      .select("id", "created_by", "status")
-      .where({ id: requestId })
-      .first();
+  async assertCanUpload(requestId: number, userId: number, trx?: Knex.Transaction) {
+    const db = trx ?? this.dbService.db;
+    await this.assertUserCanSubmit(userId, db);
+    const query = db("file_requests").select("created_by", "status").where({ id: requestId });
+    if (trx) query.forUpdate();
+    const request = await query.first();
     if (!request) throw new NotFoundException();
-    if (request.created_by !== actor.id) throw new ForbiddenException("Access denied");
+    if (request.created_by !== userId) throw new ForbiddenException("Access denied");
     if (request.status !== "pending") throw new BadRequestException("Request is not pending");
+  }
 
-    const maxSizeMb = Number(this.config.get<string>("MAX_UPLOAD_SIZE_MB", "10"));
-    if (file.size > maxSizeMb * 1024 * 1024) {
-      await this.deleteFileSafe(file.path);
-      throw new BadRequestException("File too large");
-    }
-
-    const allowed = (this.config.get<string>("ALLOWED_EXTENSIONS", "pdf,txt,docx") || "")
-      .split(",")
-      .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
-    const originalName = decodeUploadFilename(file.originalname);
-    const ext = path.extname(originalName).replace(".", "").toLowerCase();
-    if (allowed.length && !allowed.includes(ext)) {
-      await this.deleteFileSafe(file.path);
-      throw new BadRequestException("File extension not allowed");
-    }
-    const allowedMimes = (this.config.get<string>("ALLOWED_MIME_TYPES", "") || "")
-      .split(",")
-      .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
-    const mime = (file.mimetype || "").toLowerCase();
-    if (allowedMimes.length && !allowedMimes.includes(mime)) {
-      await this.deleteFileSafe(file.path);
-      throw new BadRequestException("File type not allowed");
-    }
-
-    const newPath = await this.buildAssetPath(originalName);
-    await this.ensureUploadDir(path.dirname(newPath));
-    await fs.rename(file.path, newPath);
-
-    const existing = await this.dbService.db("file_request_assets")
-      .where({ file_request_id: requestId, lang })
-      .first();
-    if (existing) {
-      await this.deleteFileSafe(existing.path);
-      await this.dbService.db("file_request_assets").where({ id: existing.id }).delete();
-    }
-
-    const [asset] = await this.dbService.db("file_request_assets")
-      .insert({
-        file_request_id: requestId,
-        lang,
+  async uploadRequestAsset(requestId: number, lang: string, file: Express.Multer.File, actor: any) {
+    const originalName = validateDocumentUpload(file, this.config);
+    const newPath = await newDocumentPath(this.config, originalName);
+    const { id, previousPath } = await this.dbService.db.transaction(async (trx) => {
+      await this.assertCanUpload(requestId, actor.id, trx);
+      const existing = await trx("file_request_assets")
+        .where({ file_request_id: requestId, lang })
+        .first("path");
+      const now = trx.fn.now();
+      const metadata = {
         original_name: originalName,
         mime: file.mimetype,
         size: file.size,
         path: newPath,
-        created_at: this.dbService.db.fn.now(),
-        updated_at: this.dbService.db.fn.now()
-      })
-      .returning("id");
-
-    await this.dbService.db("file_requests")
-      .update({ updated_at: this.dbService.db.fn.now() })
-      .where({ id: requestId });
+        updated_at: now
+      };
+      const [asset] = await trx("file_request_assets")
+        .insert({ file_request_id: requestId, lang, ...metadata, created_at: now })
+        .onConflict(["file_request_id", "lang"])
+        .merge({ ...metadata, checksum: null })
+        .returning("id");
+      await trx("file_requests").where({ id: requestId }).update({ updated_at: now });
+      await fs.rename(file.path, newPath);
+      return { id: asset.id, previousPath: existing?.path };
+    }).catch(async (error) => {
+      await removeDocumentFile(newPath);
+      throw error;
+    });
+    if (previousPath) await removeDocumentFile(previousPath);
 
     await this.auditService.log({
       actorUserId: actor.id,
@@ -417,7 +339,7 @@ export class FileRequestsService {
       meta: { lang, size: file.size, originalName }
     });
 
-    return { id: asset.id || asset };
+    return { id };
   }
 
   async listUserRequests(
@@ -779,14 +701,15 @@ export class FileRequestsService {
     if (request.created_by !== actor.id) throw new ForbiddenException("Access denied");
     if (request.status !== "pending") throw new BadRequestException("Request is not pending");
 
-    await this.dbService.db("file_requests")
+    const updated = await this.dbService.db("file_requests")
       .update({
         status: "canceled",
         resolved_by: actor.id,
         resolved_at: this.dbService.db.fn.now(),
         updated_at: this.dbService.db.fn.now()
       })
-      .where({ id: requestId });
+      .where({ id: requestId, status: "pending" });
+    if (!updated) throw new BadRequestException("Request is not pending");
 
     await this.deleteRequestAssets(requestId);
 
@@ -801,30 +724,59 @@ export class FileRequestsService {
   }
 
   async approveRequest(requestId: number, actor: any) {
-    const request = await this.dbService.db("file_requests")
-      .where({ id: requestId })
-      .first();
-    if (!request) throw new NotFoundException();
-    if (request.status !== "pending") throw new BadRequestException("Request is not pending");
+    const { fileItemId, versionId, versionNumber, isUpdate } = await this.dbService.db.transaction(async (trx) => {
+      // Uploads lock the same request row before replacing attachments.
+      const request = await trx("file_requests").where({ id: requestId }).forUpdate().first();
+      if (!request) throw new NotFoundException();
+      if (request.status !== "pending") throw new BadRequestException("Request is not pending");
+      const translations = await trx("file_request_translations").where({ file_request_id: requestId });
+      const assets = await trx("file_request_assets").where({ file_request_id: requestId });
+      if (!assets.length) throw new BadRequestException("Request assets missing");
 
-    if (request.request_type === "update") {
-      return this.approveUpdateRequest(request, actor);
-    }
+      const isUpdate = request.request_type === "update";
+      const published = isUpdate
+        ? await this.publishRequestedUpdate(trx, request, translations, assets)
+        : await this.publishRequestedFile(trx, request, translations, assets);
+      const now = trx.fn.now();
+      await trx("file_requests").where({ id: requestId }).update({
+        status: "approved",
+        rejection_reason: null,
+        resolved_by: actor.id,
+        resolved_at: now,
+        updated_at: now
+      });
+      await trx("file_request_assets").where({ file_request_id: requestId }).delete();
+      return { ...published, isUpdate };
+    });
 
-    const translations = await this.dbService.db("file_request_translations")
-      .where({ file_request_id: requestId });
-    const assets = await this.dbService.db("file_request_assets")
-      .where({ file_request_id: requestId });
+    await this.auditService.log({
+      actorUserId: actor.id,
+      action: "FILE_REQUEST_APPROVED",
+      entityType: "FILE_REQUEST",
+      entityId: requestId
+    });
+    await this.auditService.log({
+      actorUserId: actor.id,
+      action: isUpdate ? "FILE_UPDATED" : "FILE_CREATED",
+      entityType: "FILE",
+      entityId: fileItemId
+    });
+    await this.auditService.log({
+      actorUserId: actor.id,
+      action: "FILE_VERSION_CREATED",
+      entityType: "FILE_VERSION",
+      entityId: versionId,
+      meta: { versionNumber }
+    });
+    return { fileItemId };
+  }
 
-    if (!assets.length) {
-      throw new BadRequestException("Request assets missing");
-    }
-
-    const accessDepartments = await this.dbService.db("file_request_access_departments")
-      .where({ file_request_id: requestId })
+  private async publishRequestedFile(trx: Knex.Transaction, request: any, translations: any[], assets: any[]) {
+    const accessDepartments = await trx("file_request_access_departments")
+      .where({ file_request_id: request.id })
       .pluck("department_id");
-    const accessUsersRaw = await this.dbService.db("file_request_access_users")
-      .where({ file_request_id: requestId })
+    const accessUsersRaw = await trx("file_request_access_users")
+      .where({ file_request_id: request.id })
       .pluck("user_id");
     const accessUserSet = new Set<number>(accessUsersRaw.map((id: number) => Number(id)));
     if (request.access_type === "restricted" && request.created_by) {
@@ -832,45 +784,131 @@ export class FileRequestsService {
     }
     const accessUsers = request.access_type === "restricted" ? Array.from(accessUserSet) : [];
 
-    const now = this.dbService.db.fn.now();
+    const now = trx.fn.now();
+    const [fileItem] = await trx("file_items")
+      .insert({
+        section_id: request.section_id,
+        category_id: request.category_id,
+        access_type: request.access_type,
+        created_by: request.created_by,
+        created_at: now,
+        updated_at: now
+      })
+      .returning("id");
 
-    const { fileItemId, versionId } = await this.dbService.db.transaction(async (trx) => {
-      const [fileItem] = await trx("file_items")
-        .insert({
-          section_id: request.section_id,
-          category_id: request.category_id,
-          access_type: request.access_type,
-          created_by: request.created_by,
-          created_at: now,
-          updated_at: now
-        })
-        .returning("id");
+    const fileItemId = fileItem.id || fileItem;
 
-      const fileItemId = fileItem.id || fileItem;
+    const [version] = await trx("file_versions")
+      .insert({
+        file_item_id: fileItemId,
+        version_number: 1,
+        comment: null,
+        created_by: request.created_by,
+        created_at: now,
+        updated_at: now
+      })
+      .returning("id");
 
-      const [version] = await trx("file_versions")
-        .insert({
+    const versionId = version.id || version;
+
+    await trx("file_items").update({ current_version_id: versionId }).where({ id: fileItemId });
+
+    await trx("file_translations").insert(
+      translations.map((t: any) => ({
+        file_item_id: fileItemId,
+        lang: t.lang,
+        title: t.title,
+        description: t.description || null
+      }))
+    );
+    await trx("file_version_translations").insert(
+      translations.map((t: any) => ({
+        file_version_id: versionId,
+        lang: t.lang,
+        title: t.title,
+        description: t.description || null
+      }))
+    );
+
+    if (request.access_type !== "public" && accessDepartments.length) {
+      await trx("file_access_departments").insert(
+        accessDepartments.map((id: number) => ({
           file_item_id: fileItemId,
-          version_number: 1,
-          comment: null,
-          created_by: request.created_by,
-          created_at: now,
-          updated_at: now
-        })
-        .returning("id");
+          department_id: id
+        }))
+      );
+    }
+    if (request.access_type === "restricted" && accessUsers.length) {
+      await trx("file_access_users").insert(
+        accessUsers.map((id: number) => ({
+          file_item_id: fileItemId,
+          user_id: id
+        }))
+      );
+    }
 
-      const versionId = version.id || version;
+    await trx("file_version_assets").insert(
+      assets.map((asset: any) => ({
+        file_version_id: versionId,
+        lang: asset.lang,
+        original_name: asset.original_name,
+        mime: asset.mime,
+        size: asset.size,
+        path: asset.path,
+        checksum: asset.checksum || null,
+        created_at: now,
+        updated_at: now
+      }))
+    );
 
-      await trx("file_items").update({ current_version_id: versionId }).where({ id: fileItemId });
+    return { fileItemId, versionId, versionNumber: 1 };
+  }
 
+  private async publishRequestedUpdate(trx: Knex.Transaction, request: any, translations: any[], assets: any[]) {
+    if (!request.file_item_id) {
+      throw new BadRequestException("Target file missing");
+    }
+
+    const file = await trx("file_items")
+      .where({ id: request.file_item_id })
+      .whereNull("deleted_at")
+      .forUpdate()
+      .first();
+    if (!file) throw new NotFoundException();
+
+    const now = trx.fn.now();
+    const maxVersionRow = await trx("file_versions")
+      .where({ file_item_id: request.file_item_id })
+      .max<{ max: number }>("version_number as max")
+      .first();
+    const nextVersionNumber = Number(maxVersionRow?.max || 0) + 1;
+
+    if (translations.length > 0) {
+      await trx("file_translations").where({ file_item_id: request.file_item_id }).delete();
       await trx("file_translations").insert(
         translations.map((t: any) => ({
-          file_item_id: fileItemId,
+          file_item_id: request.file_item_id,
           lang: t.lang,
           title: t.title,
           description: t.description || null
         }))
       );
+    }
+
+    const [version] = await trx("file_versions")
+      .insert({
+        file_item_id: request.file_item_id,
+        version_number: nextVersionNumber,
+        comment: request.comment || null,
+        created_by: request.created_by,
+        created_at: now,
+        updated_at: now
+      })
+      .returning("id");
+
+    const versionId = version.id || version;
+
+    if (translations.length > 0) {
       await trx("file_version_translations").insert(
         translations.map((t: any) => ({
           file_version_id: versionId,
@@ -879,199 +917,27 @@ export class FileRequestsService {
           description: t.description || null
         }))
       );
-
-      if (request.access_type !== "public" && accessDepartments.length) {
-        await trx("file_access_departments").insert(
-          accessDepartments.map((id: number) => ({
-            file_item_id: fileItemId,
-            department_id: id
-          }))
-        );
-      }
-      if (request.access_type === "restricted" && accessUsers.length) {
-        await trx("file_access_users").insert(
-          accessUsers.map((id: number) => ({
-            file_item_id: fileItemId,
-            user_id: id
-          }))
-        );
-      }
-
-      await trx("file_version_assets").insert(
-        assets.map((asset: any) => ({
-          file_version_id: versionId,
-          lang: asset.lang,
-          original_name: asset.original_name,
-          mime: asset.mime,
-          size: asset.size,
-          path: asset.path,
-          checksum: asset.checksum || null,
-          created_at: now,
-          updated_at: now
-        }))
-      );
-
-      await trx("file_requests")
-        .update({
-          status: "approved",
-          rejection_reason: null,
-          resolved_by: actor.id,
-          resolved_at: now,
-          updated_at: now
-        })
-        .where({ id: requestId });
-
-      await trx("file_request_assets").where({ file_request_id: requestId }).delete();
-
-      return { fileItemId, versionId };
-    });
-
-    await this.auditService.log({
-      actorUserId: actor.id,
-      action: "FILE_REQUEST_APPROVED",
-      entityType: "FILE_REQUEST",
-      entityId: requestId
-    });
-
-    await this.auditService.log({
-      actorUserId: actor.id,
-      action: "FILE_CREATED",
-      entityType: "FILE",
-      entityId: fileItemId
-    });
-
-    await this.auditService.log({
-      actorUserId: actor.id,
-      action: "FILE_VERSION_CREATED",
-      entityType: "FILE_VERSION",
-      entityId: versionId,
-      meta: { versionNumber: 1 }
-    });
-
-    return { fileItemId };
-  }
-
-  private async approveUpdateRequest(request: any, actor: any) {
-    const requestId = request.id;
-    if (!request.file_item_id) {
-      throw new BadRequestException("Target file missing");
     }
 
-    const file = await this.dbService.db("file_items")
-      .where({ id: request.file_item_id })
-      .whereNull("deleted_at")
-      .first();
-    if (!file) throw new NotFoundException();
+    await trx("file_items")
+      .update({ current_version_id: versionId, updated_at: now })
+      .where({ id: request.file_item_id });
 
-    const translations = await this.dbService.db("file_request_translations")
-      .where({ file_request_id: requestId });
-    const assets = await this.dbService.db("file_request_assets")
-      .where({ file_request_id: requestId });
+    await trx("file_version_assets").insert(
+      assets.map((asset: any) => ({
+        file_version_id: versionId,
+        lang: asset.lang,
+        original_name: asset.original_name,
+        mime: asset.mime,
+        size: asset.size,
+        path: asset.path,
+        checksum: asset.checksum || null,
+        created_at: now,
+        updated_at: now
+      }))
+    );
 
-    if (!assets.length) {
-      throw new BadRequestException("Request assets missing");
-    }
-
-    const now = this.dbService.db.fn.now();
-    const maxVersionRow = await this.dbService.db("file_versions")
-      .where({ file_item_id: request.file_item_id })
-      .max<{ max: number }>("version_number as max")
-      .first();
-    const nextVersionNumber = Number(maxVersionRow?.max || 0) + 1;
-
-    const { versionId } = await this.dbService.db.transaction(async (trx) => {
-      if (translations.length > 0) {
-        await trx("file_translations").where({ file_item_id: request.file_item_id }).delete();
-        await trx("file_translations").insert(
-          translations.map((t: any) => ({
-            file_item_id: request.file_item_id,
-            lang: t.lang,
-            title: t.title,
-            description: t.description || null
-          }))
-        );
-      }
-
-      const [version] = await trx("file_versions")
-        .insert({
-          file_item_id: request.file_item_id,
-          version_number: nextVersionNumber,
-          comment: request.comment || null,
-          created_by: request.created_by,
-          created_at: now,
-          updated_at: now
-        })
-        .returning("id");
-
-      const versionId = version.id || version;
-
-      if (translations.length > 0) {
-        await trx("file_version_translations").insert(
-          translations.map((t: any) => ({
-            file_version_id: versionId,
-            lang: t.lang,
-            title: t.title,
-            description: t.description || null
-          }))
-        );
-      }
-
-      await trx("file_items")
-        .update({ current_version_id: versionId, updated_at: now })
-        .where({ id: request.file_item_id });
-
-      await trx("file_version_assets").insert(
-        assets.map((asset: any) => ({
-          file_version_id: versionId,
-          lang: asset.lang,
-          original_name: asset.original_name,
-          mime: asset.mime,
-          size: asset.size,
-          path: asset.path,
-          checksum: asset.checksum || null,
-          created_at: now,
-          updated_at: now
-        }))
-      );
-
-      await trx("file_requests")
-        .update({
-          status: "approved",
-          rejection_reason: null,
-          resolved_by: actor.id,
-          resolved_at: now,
-          updated_at: now
-        })
-        .where({ id: requestId });
-
-      await trx("file_request_assets").where({ file_request_id: requestId }).delete();
-
-      return { versionId };
-    });
-
-    await this.auditService.log({
-      actorUserId: actor.id,
-      action: "FILE_REQUEST_APPROVED",
-      entityType: "FILE_REQUEST",
-      entityId: requestId
-    });
-
-    await this.auditService.log({
-      actorUserId: actor.id,
-      action: "FILE_UPDATED",
-      entityType: "FILE",
-      entityId: request.file_item_id
-    });
-
-    await this.auditService.log({
-      actorUserId: actor.id,
-      action: "FILE_VERSION_CREATED",
-      entityType: "FILE_VERSION",
-      entityId: versionId,
-      meta: { versionNumber: nextVersionNumber }
-    });
-
-    return { fileItemId: request.file_item_id };
+    return { fileItemId: request.file_item_id, versionId, versionNumber: nextVersionNumber };
   }
 
   async rejectRequest(requestId: number, actor: any, reason?: string | null) {
@@ -1083,7 +949,7 @@ export class FileRequestsService {
     if (request.status !== "pending") throw new BadRequestException("Request is not pending");
 
     const rejectionReason = reason ? String(reason).trim() || null : null;
-    await this.dbService.db("file_requests")
+    const updated = await this.dbService.db("file_requests")
       .update({
         status: "rejected",
         rejection_reason: rejectionReason,
@@ -1091,7 +957,8 @@ export class FileRequestsService {
         resolved_at: this.dbService.db.fn.now(),
         updated_at: this.dbService.db.fn.now()
       })
-      .where({ id: requestId });
+      .where({ id: requestId, status: "pending" });
+    if (!updated) throw new BadRequestException("Request is not pending");
 
     await this.deleteRequestAssets(requestId);
 
@@ -1110,7 +977,7 @@ export class FileRequestsService {
       .where({ file_request_id: requestId })
       .select("id", "path");
     for (const asset of assets) {
-      await this.deleteFileSafe(asset.path);
+      await removeDocumentFile(asset.path);
     }
     await this.dbService.db("file_request_assets").where({ file_request_id: requestId }).delete();
   }

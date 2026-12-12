@@ -13,11 +13,7 @@ import {
   UseInterceptors
 } from "@nestjs/common";
 import { ApiBearerAuth, ApiConsumes, ApiTags } from "@nestjs/swagger";
-import { FileInterceptor } from "@nestjs/platform-express";
-import { diskStorage } from "multer";
-import { uploadLimits } from "../../common/upload-limits";
-import fs from "fs";
-import path from "path";
+import { DocumentUpload, DocumentUploadCleanup } from "./document-upload";
 import { Roles } from "../../common/decorators/roles.decorator";
 import { Access } from "../../common/decorators/access.decorator";
 import { User } from "../../common/decorators/user.decorator";
@@ -31,13 +27,6 @@ import { CreateVersionDto } from "./dto/create-version.dto";
 import { SetCurrentVersionDto } from "./dto/set-current-version.dto";
 import { UploadAssetDto } from "./dto/upload-asset.dto";
 import { TrashQueryDto } from "./dto/trash-query.dto";
-
-const rawUploadDir = process.env.UPLOAD_DIR || "uploads";
-const uploadDir = path.isAbsolute(rawUploadDir) ? rawUploadDir : path.resolve(process.cwd(), rawUploadDir);
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-const maxSize = Number(process.env.MAX_UPLOAD_SIZE_MB || 10) * 1024 * 1024;
 
 @ApiTags("dashboard/files")
 @ApiBearerAuth()
@@ -147,21 +136,7 @@ export class FilesController {
   }
 
   @ApiConsumes("multipart/form-data")
-  @UseInterceptors(
-    FileInterceptor("file", {
-      storage: diskStorage({
-        destination: uploadDir,
-        // Fixed ".tmp" extension: multer writes to disk before the extension
-        // allowlist runs in uploadAsset, so an attacker-chosen extension would
-        // briefly exist under the uploads dir. The final name is rebuilt from
-        // the original name once validation passes.
-        filename: (_req, _file, cb) => {
-          cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}.tmp`);
-        }
-      }),
-      limits: uploadLimits(maxSize)
-    })
-  )
+  @UseInterceptors(DocumentUploadCleanup, DocumentUpload)
   @Post("files/:id/versions/:versionId/assets")
   @Access("file.asset.upload")
   async uploadAsset(
